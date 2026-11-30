@@ -39,7 +39,7 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
     throw new Error('Listing photo service is missing its server configuration.');
   }
   const origins = new Set(allowedOrigins.split(',').map(value => value.trim()).filter(Boolean));
-  const backendHeaders = { apikey: storageKey };
+  const backendHeaders = { apikey: storageKey, 'Content-Type': 'application/json' };
   if (!storageKey.startsWith('sb_secret_')) backendHeaders.Authorization = `Bearer ${storageKey}`;
 
   return async request => {
@@ -61,24 +61,22 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
     if (!ids) return json(400, { error: 'invalid_listing_ids' });
 
     try {
-      const listingsUrl = new URL('/rest/v1/listings', origin);
-      listingsUrl.searchParams.set('select', 'id,image_path,publication_status');
-      listingsUrl.searchParams.set('publication_status', 'eq.published');
-      listingsUrl.searchParams.set('id', `in.(${ids.join(',')})`);
-      const authOptions = { headers: backendHeaders, redirect: 'error', signal: AbortSignal.timeout(8000) };
-      const query = await fetchImpl(listingsUrl, authOptions);
+      const query = await fetchImpl(new URL('/rest/v1/rpc/oneoftwo_published_listing_photo_paths', origin), {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+        headers: backendHeaders, body: JSON.stringify({ listing_ids: ids })
+      });
       if (!query.ok) return json(503, { error: 'photos_unavailable' });
       const rows = await query.json();
-      if (!Array.isArray(rows)) return json(503, { error: 'photos_unavailable' });
+      if (!Array.isArray(rows) || rows.length > ids.length) return json(503, { error: 'photos_unavailable' });
       const requested = new Set(ids);
-      const visible = rows.filter(row => row && requested.has(row.id) && row.publication_status === 'published' &&
+      const visible = rows.filter(row => row && Object.keys(row).length === 2 && requested.has(row.id) &&
         typeof row.image_path === 'string' && opaquePath.test(row.image_path));
       const paths = new Set(visible.map(row => row.image_path));
       if (!paths.size) return json(200, { photos: [] });
 
       const signed = await fetchImpl(new URL('/storage/v1/object/sign/listing-images', origin), {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
-        headers: { ...backendHeaders, 'Content-Type': 'application/json' },
+        headers: backendHeaders,
         body: JSON.stringify({ paths: [...paths], expiresIn: 300 })
       });
       if (!signed.ok) return json(503, { error: 'photos_unavailable' });

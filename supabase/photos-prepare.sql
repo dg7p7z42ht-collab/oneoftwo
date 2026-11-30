@@ -78,6 +78,27 @@ $$;
 revoke all on function public.oneoftwo_listing_photo_read_mode() from public, anon, authenticated;
 grant execute on function public.oneoftwo_listing_photo_read_mode() to anon, authenticated;
 
+-- service_role bypasses RLS. Let the server resolve published photos through
+-- this bounded lookup without granting direct access to any listing columns.
+create or replace function public.oneoftwo_published_listing_photo_paths(listing_ids uuid[])
+returns table (id uuid, image_path text)
+language sql
+stable security definer
+set search_path = ''
+as $$
+  select l.id, l.image_path::text
+  from public.listings as l
+  where l.id = any(case when pg_catalog.array_ndims(listing_ids) = 1
+    and pg_catalog.cardinality(listing_ids) between 1 and 50
+    then listing_ids else array[]::uuid[] end)
+    and (select public.oneoftwo_listing_photo_read_mode()) = 'opaque'
+    and l.publication_status = 'published'
+    and l.image_path ~ '^photos/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}[.](jpg|png|webp)$';
+$$;
+revoke all on function public.oneoftwo_published_listing_photo_paths(uuid[])
+from public, anon, authenticated, service_role;
+grant execute on function public.oneoftwo_published_listing_photo_paths(uuid[]) to service_role;
+
 create or replace function public.oneoftwo_reserve_listing_photo(extension text)
 returns text
 language plpgsql
@@ -193,6 +214,15 @@ begin
   end loop;
   if has_function_privilege('anon', 'public.oneoftwo_reserve_listing_photo(text)', 'EXECUTE') then
     raise exception 'Anonymous access to the photo reservation function remains enabled.';
+  end if;
+  if has_function_privilege('anon', 'public.oneoftwo_published_listing_photo_paths(uuid[])', 'EXECUTE')
+     or has_function_privilege('authenticated', 'public.oneoftwo_published_listing_photo_paths(uuid[])', 'EXECUTE')
+     or pg_has_role('anon', 'service_role', 'SET')
+     or pg_has_role('authenticated', 'service_role', 'SET')
+     or not has_schema_privilege('service_role', 'public', 'USAGE')
+     or not has_function_privilege('service_role', 'public.oneoftwo_published_listing_photo_paths(uuid[])', 'EXECUTE')
+     or has_function_privilege('service_role', 'public.oneoftwo_published_listing_photo_paths(uuid[])', 'EXECUTE WITH GRANT OPTION') then
+    raise exception 'Unexpected permissions on the server-only photo lookup.';
   end if;
   if exists (
     select 1 from public.listings as l

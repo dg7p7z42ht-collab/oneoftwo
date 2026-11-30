@@ -2,6 +2,8 @@
 
 The browser reserves a random `photos/<UUID>.<ext>` key before each upload. A private registry stores ownership separately from the key. In opaque mode, the public pages request short-lived URLs by published listing ID. The signer returns the listing ID and an opaque signed URL. It serves published photos to guests and leaves draft photo access to the existing owner-only editor flow.
 
+The signer calls `oneoftwo_published_listing_photo_paths(uuid[])` with the server credential. The migration grants `service_role` only `EXECUTE` on this function and adds no listing column grants. The function accepts up to 50 IDs and returns only the listing ID and a canonical opaque path for published rows after cutover. `service_role` bypasses RLS, so granting it direct access to the listing ID, path and status would also let it read draft rows and any legacy owner-prefixed paths. Record existing effective listing grants in each target before deployment. Review broader grants separately if the target already has them. The lookup is unavailable to `anon` and `authenticated`.
+
 These scripts leave the existing listing write gate in its current state. The cutover requires an explicit pause. Resuming listing writes or introducing a message write gate requires its own decision.
 
 ## Before any hosted change
@@ -12,7 +14,7 @@ These scripts leave the existing listing write gate in its current state. The cu
 
 ## Prepare, copy and switch
 
-1. Run `photos-prepare.sql` under the authorized migration role. Verify `oneoftwo_listing_photo_read_mode()` returns `legacy`, the bucket is still private and the write gate is still closed. This phase adds the registry, the reservation RPC, the attachment check and compatible Storage policies.
+1. Run `photos-prepare.sql` under the authorized migration role. Verify `oneoftwo_listing_photo_read_mode()` returns `legacy`, the bucket is still private and the write gate is still closed. This phase adds the registry, the reservation RPC, the server-only lookup RPC, the attachment check and compatible Storage policies.
 2. Deploy the `listing-photo-urls` Edge Function to the approved test project and serve the web build locally against that project. Set `ONEOFTWO_PHOTO_ORIGINS` to an exact allowlist including the test site's origin. Use the built-in server credential or a server-only `ONEOFTWO_PHOTO_STORAGE_KEY`. The function is public by design and authorizes each requested ID against the current published status. Deploy **this function only** with JWT verification disabled so that guests can request photos. Verify CORS and its empty response for legacy paths. Verify the compatible web build displays legacy photos and retains EN, PL and DE before proceeding. For a future hosted web deployment, allow the verified compatibility build and its scripts to propagate before cutover. Old tabs may need a reload after the columns are withdrawn.
 3. Set the canonical target Project URL in `photos-plan.sql` and run it. Save the JSON array from `copy_manifest` to a private UTF-8 file outside the repository. The plan fingerprints all listing rows, reserves stable target keys and stops on unexpected owners, URLs or missing objects. Resolve any unclassified reference with the source bytes and approval before continuing. Preserve unreferenced originals separately.
 4. Run the copy helper from a trusted operator shell. Confirm the same Project URL and project reference. Enter the server credential only in that shell's `ONEOFTWO_PHOTO_STORAGE_KEY` environment variable, for example with a password prompt. Clear it afterwards and keep it out of commands, shell transcripts and the repository.
@@ -30,7 +32,8 @@ These scripts leave the existing listing write gate in its current state. The cu
 | Scenario | Expected result |
 | --- | --- |
 | Before and after | Same listing IDs, ownership, statuses and non-photo values. Every referenced photo has a verified copy and SHA-256. The bucket remains private and both write checks still show a pause. |
-| Guest, published photo | Homepage, category and detail display the JPEG through a fresh signed URL. Its bytes match the backed-up file. An anonymous REST read of the two photo columns is denied. |
+| Guest, published photo | Homepage, category and detail display the photo through a fresh signed URL. Its bytes match the backed-up file. An anonymous REST read of the two photo columns is denied. |
+| Server photo lookup | The server credential resolves only requested published opaque photos after cutover. It gets an empty result in legacy mode, for draft or missing IDs and for batches over 50 IDs. `anon` and `authenticated` cannot execute the lookup. Compare the effective listing grants with the recorded baseline. |
 | Guest or second account, draft | Cannot obtain metadata or a signature for somebody else's draft, including via a known listing ID, the Storage list/info API or direct Storage signing. The public signer also denies draft IDs for the owner. |
 | Owner, draft | Can open the draft and preview its stored photo through the owner-only RPC and Storage authorization even without a direct column grant on `listings`. The guest and second account get no access to that draft or its photo. |
 | Writes paused | All browser paths including direct reservation, upload, attachment and deletion stay closed. The app still allows the existing local preview. Test accepting a new upload, retry, replacement and rejection of attachment to a foreign file only in a disposable copy or a separately approved writable Staging trial. |
@@ -38,6 +41,8 @@ These scripts leave the existing listing write gate in its current state. The cu
 | Published legacy link | Verify public legacy URL denial without relying on the browser cache. Previously issued signed URLs may remain valid until expiry, and copies already saved elsewhere cannot be recalled by this migration. Test after the applicable link and cache lifetimes. |
 
 Tests with no second account, no draft, or no attached draft photo must be recorded as untested. Add the missing data only in an approved non-production exercise. Never close an access test on the basis of a `NULL` or a metadata-only result.
+
+For a disposable local restore with the Staging audit baseline, use `tests/photos-local-fixture.sql` to add a draft with photo metadata and record existing effective privileges. The fixture pauses writes in the local copy. Run `tests/photos-local-assert.sql` after prepare and after a rejected cutover with `-v opaque_mode=false`, then again after a successful cutover with its default mode. Both scripts require the local rehearsal marker `oneoftwo.pr9_local_rehearsal=on` and a Unix socket. Test Storage signing and SHA-256 separately over the isolated HTTP API with real photo bytes.
 
 ## Recovery
 
