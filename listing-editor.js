@@ -21,8 +21,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const extensions = new Map([
     ['image/jpeg', 'jpg'], ['image/png', 'png'], ['image/webp', 'webp']
   ]);
+  const opaquePhotoPath = /^photos\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/;
   const maxPhotoSize = 10 * 1024 * 1024;
-  const rowFields = 'id,title,description,category,listing_type,publication_status,image_path,image_url';
   const request = new URLSearchParams(location.search).get('draft');
 
   let requestId = request;
@@ -34,7 +34,6 @@ document.addEventListener('DOMContentLoaded', () => {
   let savedRow;
   let localPhotoUrl;
   let photoAttempt;
-  const attemptedPhotos = new Set();
 
   function setMessage(element, key) {
     if (key) {
@@ -179,14 +178,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function uploadPhoto(client, photo) {
     if (photoAttempt?.file !== photo) {
-      photoAttempt = {
-        file: photo,
-        path: editorUserId + '/' + crypto.randomUUID() + '.' + extensions.get(photo.type),
-        uploaded: false
-      };
+      const extension = extensions.get(photo.type);
+      const { data: path, error } = await client.rpc('oneoftwo_reserve_listing_photo', { extension });
+      if (error) throw error;
+      if (typeof path !== 'string' || !opaquePhotoPath.test(path) || !path.endsWith(`.${extension}`)) {
+        throw new Error('Invalid listing photo reservation');
+      }
+      photoAttempt = { file: photo, path, uploaded: false };
     }
     if (!photoAttempt.uploaded) {
-      attemptedPhotos.add(photoAttempt.path);
       const bucket = client.storage.from('listing-images');
       const { error } = await bucket.upload(photoAttempt.path, photo, {
         contentType: photo.type,
@@ -199,7 +199,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!duplicate) throw error;
         // A previous upload can succeed before its response reaches this browser.
         const existing = await bucket.createSignedUrl(photoAttempt.path, 60);
-        if (existing.error) throw error;
+        if (existing.error || !existing.data?.signedUrl) throw error;
       }
       photoAttempt.uploaded = true;
     }
@@ -207,13 +207,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function removeUnusedPhotos(client, imagePath, oldPath) {
-    const paths = [...new Set([...attemptedPhotos, oldPath])]
-      .filter(path => path && path !== imagePath);
-    if (!paths.length) return;
+    if (!oldPath || oldPath === imagePath || oldPath.startsWith('photos/')) return;
     try {
-      const { error } = await client.storage.from('listing-images').remove(paths);
+      const { error } = await client.storage.from('listing-images').remove([oldPath]);
       if (error) console.warn('Unable to remove superseded listing photo:', error);
-      else paths.forEach(path => attemptedPhotos.delete(path));
     } catch (error) {
       console.warn('Unable to remove superseded listing photo:', error);
     }
@@ -263,7 +260,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const write = previous
         ? table.update(payload).eq('id', previous.id).eq('publication_status', 'draft')
         : table.insert({ ...payload, user_id: editorUserId, client_request_id: requestId });
-      const response = await write.select(rowFields).maybeSingle();
+      const response = await write.select('id,publication_status').maybeSingle();
       if (response.error) throw response.error;
       if (!response.data) {
         const latest = await findListing(client);
@@ -275,7 +272,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         throw new Error('Listing changed before save');
       }
-      savedRow = response.data;
+      savedRow = { ...payload, ...response.data };
       await removeUnusedPhotos(client, imagePath, previous?.image_path);
 
       if (publicationStatus === 'published') {

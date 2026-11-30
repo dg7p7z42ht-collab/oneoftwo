@@ -37,3 +37,8 @@ Faza przygotowania usuwa nadmiarowe granty tabeli i kolumn rolom `PUBLIC`, `anon
 - Gdy potrzebna jest korekta po przygotowaniu schematu, wstrzymaj kroki i zachowaj kopię inwentarza oraz logów. Jeśli bucket jest wciąż publiczny, publiczny odczyt w wersji sprzed PR pozostaje zgodny. Wznów stary zapis dopiero po weryfikacji stanu bazy i zatwierdzeniu polityk potrzebnych staremu klientowi. Nie przywracaj nadmiarowych grantów przeglądarkowych ani publicznego odczytu dodatkowych kolumn.
 - Po zmianie widoczności pozostaw bucket prywatny. Przy problemie wstrzymaj zapisy poleceniem `update public.oneoftwo_listing_rollout set writes_enabled = false where singleton;` po osobnej zgodzie. Pozostaw nowe kolumny oraz odczyt adresów podpisanych i wydaj poprawkę kodu. Pełny powrót do starego kodu po przełączeniu ukryłby część zdjęć. Otwarcie bucketa mogłoby ujawnić pliki szkiców.
 - Odtworzenie bazy i plików z kopii zostaw na sytuację, w której odzyskanie przez naprawę kodu lub konfiguracji nie jest możliwe. Przed odtworzeniem uzgodnij sposób zachowania zapisów powstałych po wykonaniu kopii. Przywrócenie metadanych bazy nie przywraca plików Storage.
+
+## Losowe ścieżki zdjęć
+
+Osobny [plan migracji ścieżek zdjęć](PHOTOS-ROLLOUT.md) opisuje przełączenie, testy i odtworzenie plików.
+

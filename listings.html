@@ -351,7 +351,7 @@
 
         const cards = data.map(createListingCard);
         container.replaceChildren(...cards);
-        const urls = await imageUrls(client, data);
+        const urls = await imageUrls(client, data).catch(() => new Map());
         data.forEach((item, index) => addPhoto(cards[index], item, urls.get(item.id)));
       } catch (error) {
         console.error("Unable to load published listings.", error);
