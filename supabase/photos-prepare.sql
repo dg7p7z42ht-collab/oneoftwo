@@ -3,9 +3,14 @@
 -- and both legacy read and upload paths working during the compatibility phase.
 begin;
 set local lock_timeout = '5s';
+set local statement_timeout = '30s';
+select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('oneoftwo.photo-migration', 0));
 
 do $$
 begin
+  if to_regclass('oneoftwo_private.listing_photo_validations') is not null then
+    raise exception 'Photo validation is already installed. Do not reinstall the compatibility reader.';
+  end if;
   if not exists (
     select 1 from storage.buckets where id = 'listing-images' and not public
   ) or to_regprocedure('public.oneoftwo_listing_writes_enabled()') is null then

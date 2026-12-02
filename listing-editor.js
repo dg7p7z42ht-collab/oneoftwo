@@ -1,3 +1,57 @@
+import {
+  inspectPhoto, inspectPngMetadata, MAX_PHOTO_BYTES, MAX_PHOTO_DIMENSION, MAX_PHOTO_PIXELS, PhotoValidationError
+} from './listing-photo-format.mjs';
+
+const validationMessages = new Map([
+  ['invalid_photo', 'editor.invalidPhoto'],
+  ['photo_too_large', 'editor.photoTooLarge'],
+  ['photo_dimensions', 'editor.photoDimensions'],
+  ['photo_format_mismatch', 'editor.photoFormatMismatch']
+]);
+
+class PhotoUploadError extends Error {
+  constructor(messageKey) {
+    super('Could not confirm a verified photo upload');
+    this.messageKey = messageKey;
+  }
+}
+
+async function validatePhoto(file) {
+  if (file.size > MAX_PHOTO_BYTES) throw new PhotoValidationError('photo_too_large');
+  if (!file.size) throw new PhotoValidationError('invalid_photo');
+  const suffix = /\.(jpe?g|png|webp)$/i.exec(file.name)?.[1].toLowerCase();
+  if (!suffix) throw new PhotoValidationError('photo_format_mismatch');
+  const extension = suffix === 'jpeg' ? 'jpg' : suffix;
+  const bytes = await file.arrayBuffer();
+  const photoBytes = new Uint8Array(bytes);
+  const { mimeType } = inspectPhoto(photoBytes, extension, file.type);
+  if (extension === 'png') await inspectPngMetadata(photoBytes);
+
+  // The format/dimension check runs before asking the browser to allocate its bitmap.
+  let width, height;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(file);
+      try { ({ width, height } = bitmap); } finally { bitmap.close(); }
+    } else {
+      const image = new Image();
+      const url = URL.createObjectURL(file);
+      try {
+        image.src = url;
+        await image.decode();
+        ({ naturalWidth: width, naturalHeight: height } = image);
+      } finally { URL.revokeObjectURL(url); }
+    }
+  } catch {
+    throw new PhotoValidationError('invalid_photo');
+  }
+  if (!width || !height) throw new PhotoValidationError('invalid_photo');
+  if (width > MAX_PHOTO_DIMENSION || height > MAX_PHOTO_DIMENSION || width * height > MAX_PHOTO_PIXELS) {
+    throw new PhotoValidationError('photo_dimensions');
+  }
+  return { bytes, extension, mimeType };
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   const i18n = window.OneOfTwoI18n;
   const form = document.getElementById('listingForm');
@@ -18,11 +72,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const descriptionInput = document.getElementById('itemDescription');
   const photoInput = document.getElementById('itemImage');
   const editorFields = [...form.querySelectorAll('input, select, textarea')];
-  const extensions = new Map([
-    ['image/jpeg', 'jpg'], ['image/png', 'png'], ['image/webp', 'webp']
-  ]);
   const opaquePhotoPath = /^photos\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/;
-  const maxPhotoSize = 10 * 1024 * 1024;
   const request = new URLSearchParams(location.search).get('draft');
 
   let requestId = request;
@@ -34,6 +84,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let savedRow;
   let localPhotoUrl;
   let photoAttempt;
+  let photoCheck;
+  let previewRequest = 0;
 
   function setMessage(element, key) {
     if (key) {
@@ -60,18 +112,22 @@ document.addEventListener('DOMContentLoaded', () => {
       titleInput.focus();
       return null;
     }
-    const photo = photoInput.files[0];
-    if (photo && (!extensions.has(photo.type) || photo.size === 0 || photo.size > maxPhotoSize)) {
-      setMessage(status, 'editor.invalidPhoto');
-      photoInput.focus();
-      return null;
-    }
     return {
       title,
       category: categoryInput.value,
       description: descriptionInput.value.trim(),
       listing_type: form.querySelector('input[name="type"]:checked').value
     };
+  }
+
+  function checkPhoto(file) {
+    if (photoCheck?.file !== file) photoCheck = { file, result: validatePhoto(file) };
+    return photoCheck.result;
+  }
+
+  function showPhotoError(error) {
+    setMessage(status, validationMessages.get(error?.code) ?? 'editor.invalidPhoto');
+    photoInput.focus();
   }
 
   async function showPreview(values) {
@@ -176,31 +232,37 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function uploadPhoto(client, photo) {
+  async function uploadPhoto(client, photo, validated) {
     if (photoAttempt?.file !== photo) {
-      const extension = extensions.get(photo.type);
-      const { data: path, error } = await client.rpc('oneoftwo_reserve_listing_photo', { extension });
+      const { data: path, error } = await client.rpc('oneoftwo_reserve_listing_photo', { extension: validated.extension });
       if (error) throw error;
-      if (typeof path !== 'string' || !opaquePhotoPath.test(path) || !path.endsWith(`.${extension}`)) {
+      if (typeof path !== 'string' || !opaquePhotoPath.test(path) || !path.endsWith(`.${validated.extension}`)) {
         throw new Error('Invalid listing photo reservation');
       }
       photoAttempt = { file: photo, path, uploaded: false };
     }
     if (!photoAttempt.uploaded) {
-      const bucket = client.storage.from('listing-images');
-      const { error } = await bucket.upload(photoAttempt.path, photo, {
-        contentType: photo.type,
-        upsert: false
+      // Keep the reservation and immutable bytes across an uncertain response.
+      // Only the verifier can confirm that these exact bytes were stored.
+      const { data, error } = await client.functions.invoke('listing-photo-verify-upload', {
+        headers: {
+          'Content-Type': validated.mimeType,
+          'x-oneoftwo-photo-path': photoAttempt.path
+        },
+        body: validated.bytes
       });
       if (error) {
-        const statusCode = String(error.statusCode ?? error.status);
-        const duplicate = statusCode === '409' ||
-          (statusCode === '400' && /already exists|duplicate/i.test(error.message));
-        if (!duplicate) throw error;
-        // A previous upload can succeed before its response reaches this browser.
-        const existing = await bucket.createSignedUrl(photoAttempt.path, 60);
-        if (existing.error || !existing.data?.signedUrl) throw error;
+        const response = error.context;
+        const detail = typeof response?.json === 'function' ? await response.json().catch(() => null) : null;
+        const message = validationMessages.get(detail?.error);
+        if (message) throw new PhotoUploadError(message);
+        if (response?.status === 413) throw new PhotoUploadError('editor.photoTooLarge');
+        if (response?.status === 422) throw new PhotoUploadError('editor.invalidPhoto');
+        if (response?.status === 409) throw new PhotoUploadError('editor.photoUploadConflict');
+        if (response?.status === 401) throw new PhotoUploadError('editor.saveError.session');
+        throw error;
       }
+      if (data?.verified !== true) throw new PhotoUploadError('editor.saveError.photo');
       photoAttempt.uploaded = true;
     }
     return photoAttempt.path;
@@ -225,11 +287,17 @@ document.addEventListener('DOMContentLoaded', () => {
     saving = true;
     updateControls();
     result.hidden = true;
-    setMessage(status, 'editor.saving');
-    const client = OneOfTwoAuth.getClient();
     let operation = 'session';
 
     try {
+      let validated;
+      if (photo) {
+        setMessage(status, 'editor.checkingPhoto');
+        try { validated = await checkPhoto(photo); }
+        catch (error) { showPhotoError(error); return; }
+      }
+      setMessage(status, 'editor.saving');
+      const client = OneOfTwoAuth.getClient();
       const { data, error } = await client.auth.getUser();
       if (error || data?.user?.id !== editorUserId) {
         editorUserId = null;
@@ -248,7 +316,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       operation = 'photo';
-      const imagePath = photo ? await uploadPhoto(client, photo) : previous?.image_path ?? null;
+      const imagePath = photo ? await uploadPhoto(client, photo, validated) : previous?.image_path ?? null;
       operation = 'save';
       const payload = {
         ...values,
@@ -285,24 +353,43 @@ document.addEventListener('DOMContentLoaded', () => {
         result.hidden = false;
       }
     } catch (error) {
-      console.error('Listing operation failed:', operation, error);
-      setMessage(status, `editor.saveError.${operation}`);
+      if (error instanceof PhotoUploadError) {
+        setMessage(status, error.messageKey);
+      } else {
+        console.error('Listing operation failed:', operation, error);
+        setMessage(status, `editor.saveError.${operation}`);
+      }
     } finally {
       saving = false;
       updateControls();
     }
   }
 
-  form.addEventListener('submit', event => {
+  form.addEventListener('submit', async event => {
     event.preventDefault();
     if (loading || saving || published) return;
     setMessage(status);
     const values = readForm();
-    if (values) showPreview(values);
+    if (!values) return;
+    const request = ++previewRequest;
+    const photo = photoInput.files[0];
+    if (photo) {
+      setMessage(status, 'editor.checkingPhoto');
+      try { await checkPhoto(photo); }
+      catch (error) {
+        if (request === previewRequest && !saving) showPhotoError(error);
+        return;
+      }
+      if (request !== previewRequest || saving || published) return;
+      setMessage(status);
+    }
+    await showPreview(values);
   });
   draftButton.addEventListener('click', () => save('draft'));
   publishButton.addEventListener('click', () => save('published'));
   photoInput.addEventListener('change', () => {
+    previewRequest++;
+    photoCheck = undefined;
     if (localPhotoUrl) URL.revokeObjectURL(localPhotoUrl);
     localPhotoUrl = null;
     preview.hidden = true;
