@@ -48,13 +48,31 @@ async function withEditor(options, exercise) {
   };
   el('itemTitle').value = 'Test item';
   el('itemCategory').value = 'home';
+  let url = new URL('http://127.0.0.1:8080/add-listing.html');
+  const values = new Map();
+  const localStorage = {
+    getItem(key) { return values.get(key) ?? null; },
+    setItem(key, value) { values.set(key, String(value)); },
+    removeItem(key) { values.delete(key); }
+  };
+  const location = {
+    get href() { return url.href; },
+    get origin() { return url.origin; },
+    get pathname() { return url.pathname; },
+    get search() { return url.search; }
+  };
+  const history = { replaceState(_state, _title, path) { url = new URL(path, url); } };
   const calls = { decode: 0, reserve: [], verify: [], write: [] };
   const client = {
+    supabaseUrl: 'http://127.0.0.1:54321',
     auth: { async getUser() { return { data: { user: { id: sessionId } } }; } },
     rpc(name, args) {
       if (name === 'oneoftwo_listing_writes_enabled') return Promise.resolve({ data: !options.paused });
       if (name === 'oneoftwo_listing_for_edit') return { async maybeSingle() { return { data: null }; } };
       assert.equal(name, 'oneoftwo_reserve_listing_photo');
+      const request = url.searchParams.get('attempt');
+      assert.match(request, /^[0-9a-f-]{36}$/);
+      assert.ok([...values.values()].some(value => value.includes(request)), 'The attempt must be durable before reserving a photo');
       calls.reserve.push(args);
       return Promise.resolve({ data: path });
     },
@@ -88,9 +106,11 @@ async function withEditor(options, exercise) {
   }
   let start;
   install('document', { getElementById: el, addEventListener(name, callback) { if (name === 'DOMContentLoaded') start = callback; } });
-  install('location', { search: '' });
-  install('history', { replaceState() {} });
-  install('window', { OneOfTwoI18n: { href: path => path, translate() {}, t: key => key } });
+  install('location', location);
+  install('history', history);
+  install('localStorage', localStorage);
+  install('navigator', { locks: { async request(_name, callback) { return callback(); } } });
+  install('window', { location, history, localStorage, OneOfTwoI18n: { href: path => path, translate() {}, t: key => key } });
   install('OneOfTwoAuth', { getClient: () => client });
   install('createImageBitmap', async () => {
     calls.decode++;

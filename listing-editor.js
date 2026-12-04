@@ -60,6 +60,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const status = document.getElementById('listingStatus');
   const result = document.getElementById('listingResult');
   const resultLink = document.getElementById('listingResultLink');
+  const newListingLink = document.getElementById('newListingLink');
   const preview = document.getElementById('preview');
   const previewType = document.getElementById('previewType');
   const previewCategory = document.getElementById('previewCategory');
@@ -73,11 +74,18 @@ document.addEventListener('DOMContentLoaded', () => {
   const photoInput = document.getElementById('itemImage');
   const editorFields = [...form.querySelectorAll('input, select, textarea')];
   const opaquePhotoPath = /^photos\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/;
-  const request = new URLSearchParams(location.search).get('draft');
+  const params = new URLSearchParams(location.search);
+  const draftRequest = params.get('draft');
+  const attemptRequest = params.get('attempt');
+  const startNew = params.get('new') === '1';
+  const requestPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-  let requestId = request;
+  let requestId;
+  let attemptKey;
   let editorUserId;
-  let loading = Boolean(request);
+  let editingDraft = draftRequest !== null;
+  let attemptBlocked = false;
+  let loading = true;
   let saving = false;
   let writesEnabled = false;
   let published = false;
@@ -100,8 +108,9 @@ document.addEventListener('DOMContentLoaded', () => {
   function updateControls() {
     editorFields.forEach(field => { field.disabled = loading || saving || published; });
     previewButton.disabled = loading || saving || published;
-    draftButton.disabled = loading || saving || published || !editorUserId || !writesEnabled;
+    draftButton.disabled = loading || saving || published || attemptBlocked || !editorUserId || !writesEnabled;
     publishButton.disabled = draftButton.disabled;
+    newListingLink.hidden = loading || saving || !editorUserId || (!requestId && !attemptBlocked);
   }
 
   function readForm() {
@@ -159,6 +168,71 @@ document.addEventListener('DOMContentLoaded', () => {
     return client.rpc('oneoftwo_listing_for_edit', { request_id: requestId }).maybeSingle();
   }
 
+  function pendingAttempt() {
+    const stored = window.localStorage.getItem(attemptKey);
+    return requestPattern.test(stored ?? '') ? stored : null;
+  }
+
+  function withAttemptLock(callback) {
+    return globalThis.navigator?.locks?.request(attemptKey, callback) ?? callback();
+  }
+
+  function setAttemptUrl(kind) {
+    history.replaceState(null, '', i18n.href(`add-listing.html?${kind}=${encodeURIComponent(requestId)}`));
+  }
+
+  async function claimAttempt() {
+    await withAttemptLock(() => {
+      requestId = (!startNew && pendingAttempt()) || crypto.randomUUID();
+      window.localStorage.setItem(attemptKey, requestId);
+      if (pendingAttempt() !== requestId) throw new Error('Listing attempt could not be persisted');
+      setAttemptUrl('attempt');
+    });
+  }
+
+  async function clearConfirmedAttempt() {
+    try {
+      await withAttemptLock(() => {
+        if (pendingAttempt() === requestId) window.localStorage.removeItem(attemptKey);
+      });
+    } catch {
+      // The confirmed row can still be recovered by this request ID.
+    }
+  }
+
+  function populateDraft(row) {
+    savedRow = row;
+    titleInput.value = row.title;
+    categoryInput.value = row.category;
+    descriptionInput.value = row.description || '';
+    form.querySelectorAll('input[name="type"]').forEach(input => {
+      input.checked = input.value === row.listing_type;
+    });
+  }
+
+  async function showConfirmedListing(row, recovered = false) {
+    setAttemptUrl('draft');
+    editingDraft = true;
+    savedRow = row;
+    await clearConfirmedAttempt();
+    if (recovered) {
+      if (photoInput.files[0]) {
+        photoInput.value = '';
+        photoInput.dispatchEvent(new Event('change'));
+      }
+      photoAttempt = undefined;
+      populateDraft(row);
+    }
+    if (row.publication_status === 'published') {
+      showPublished(row);
+    } else {
+      setMessage(status, !writesEnabled ? 'editor.writesPaused' : recovered ? 'editor.draftRestored' : 'editor.draftSaved');
+      resultLink.href = 'dashboard.html';
+      setMessage(resultLink, 'editor.viewDrafts');
+      result.hidden = false;
+    }
+  }
+
   async function loadSavedPhoto(client, row) {
     if (row.image_path) {
       const { data } = await client.storage.from('listing-images').createSignedUrl(row.image_path, 300);
@@ -173,7 +247,6 @@ document.addEventListener('DOMContentLoaded', () => {
     resultLink.href = 'listing.html?id=' + encodeURIComponent(row.id);
     setMessage(resultLink, 'editor.viewPublished');
     result.hidden = false;
-    document.getElementById('newListingLink').hidden = false;
   }
 
   async function initialize() {
@@ -190,8 +263,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (error) throw error;
 
       editorUserId = user.id;
+      attemptKey = `oneoftwo.listing-attempt.v1:${client.supabaseUrl ?? ''}:${editorUserId}`;
       setMessage(authStatus, 'editor.signedIn');
-      if (!requestId) requestId = crypto.randomUUID();
       try {
         const readiness = await client.rpc('oneoftwo_listing_writes_enabled');
         if (readiness.error) throw readiness.error;
@@ -202,26 +275,41 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!writesEnabled) {
         setMessage(status, 'editor.writesPaused');
       }
-      if (!request) return;
-      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
-        throw new Error('Invalid draft link');
+      let stored;
+      try { stored = pendingAttempt(); } catch { /* Report a persistence failure if a new save is requested. */ }
+      requestId = draftRequest ?? attemptRequest ?? (startNew ? null : stored);
+      if (!requestId && draftRequest === null && attemptRequest === null) return;
+      if (!requestPattern.test(requestId ?? '')) {
+        if (editingDraft) throw new Error('Invalid draft link');
+        attemptBlocked = true;
+        setMessage(status, 'editor.attemptUnavailable');
+        return;
       }
       const response = await findListing(client);
       if (response.error) throw response.error;
-      if (!response.data) throw new Error('Draft not found');
-      savedRow = response.data;
-      titleInput.value = savedRow.title;
-      categoryInput.value = savedRow.category;
-      descriptionInput.value = savedRow.description || '';
-      form.querySelectorAll('input[name="type"]').forEach(input => {
-        input.checked = input.value === savedRow.listing_type;
-      });
-      if (savedRow.publication_status === 'published') showPublished(savedRow);
+      if (editingDraft) {
+        if (!response.data) throw new Error('Draft not found');
+        populateDraft(response.data);
+        if (savedRow.publication_status === 'published') showPublished(savedRow);
+      } else if (response.data) {
+        await showConfirmedListing(response.data, true);
+      } else if (stored === requestId) {
+        setAttemptUrl('attempt');
+        if (writesEnabled) setMessage(status, 'editor.attemptPending');
+      } else {
+        attemptBlocked = true;
+        setMessage(status, 'editor.attemptUnavailable');
+      }
     } catch (error) {
       console.error('Unable to open listing editor:', error);
-      editorUserId = null;
-      setMessage(authStatus, request ? 'editor.draftOpenError' : 'editor.authCheckError');
-      if (request) {
+      if (requestId && !editingDraft && editorUserId) {
+        attemptBlocked = true;
+        setMessage(status, 'editor.saveError.read');
+      } else {
+        editorUserId = null;
+        setMessage(authStatus, editingDraft ? 'editor.draftOpenError' : 'editor.authCheckError');
+      }
+      if (editingDraft) {
         resultLink.href = 'dashboard.html';
         setMessage(resultLink, 'editor.backToDrafts');
         result.hidden = false;
@@ -279,7 +367,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function save(publicationStatus) {
-    if (saving || published || !editorUserId || !writesEnabled) return;
+    if (loading || saving || published || attemptBlocked || !editorUserId || !writesEnabled) return;
     setMessage(status);
     const values = readForm();
     if (!values) return;
@@ -290,12 +378,6 @@ document.addEventListener('DOMContentLoaded', () => {
     let operation = 'session';
 
     try {
-      let validated;
-      if (photo) {
-        setMessage(status, 'editor.checkingPhoto');
-        try { validated = await checkPhoto(photo); }
-        catch (error) { showPhotoError(error); return; }
-      }
       setMessage(status, 'editor.saving');
       const client = OneOfTwoAuth.getClient();
       const { data, error } = await client.auth.getUser();
@@ -305,15 +387,35 @@ document.addEventListener('DOMContentLoaded', () => {
         throw error || new Error('Session changed');
       }
 
+      if (!requestId) {
+        operation = 'attempt';
+        try { await claimAttempt(); }
+        catch (error) { requestId = undefined; throw error; }
+      }
       operation = 'read';
       const current = await findListing(client);
       if (current.error) throw current.error;
       const previous = current.data;
-      if (previous?.publication_status === 'published') {
-        await removeUnusedPhotos(client, previous.image_path);
-        showPublished(previous);
+      if (previous && (!editingDraft || previous.publication_status === 'published')) {
+        await showConfirmedListing(previous, true);
         return;
       }
+      if (editingDraft && !previous) throw new Error('Draft not found');
+      if (!editingDraft) {
+        operation = 'attempt';
+        if (pendingAttempt() !== requestId) {
+          attemptBlocked = true;
+          setMessage(status, 'editor.attemptUnavailable');
+          return;
+        }
+      }
+      let validated;
+      if (photo) {
+        setMessage(status, 'editor.checkingPhoto');
+        try { validated = await checkPhoto(photo); }
+        catch (error) { showPhotoError(error); return; }
+      }
+      setMessage(status, 'editor.saving');
 
       operation = 'photo';
       const imagePath = photo ? await uploadPhoto(client, photo, validated) : previous?.image_path ?? null;
@@ -329,29 +431,25 @@ document.addEventListener('DOMContentLoaded', () => {
         ? table.update(payload).eq('id', previous.id).eq('publication_status', 'draft')
         : table.insert({ ...payload, user_id: editorUserId, client_request_id: requestId });
       const response = await write.select('id,publication_status').maybeSingle();
+      if (!previous && response.error?.code === '23505') {
+        const winner = await findListing(client);
+        if (!winner.error && winner.data) {
+          await showConfirmedListing(winner.data, true);
+          return;
+        }
+      }
       if (response.error) throw response.error;
       if (!response.data) {
         const latest = await findListing(client);
         if (latest.error) throw latest.error;
         if (latest.data?.publication_status === 'published') {
-          await removeUnusedPhotos(client, latest.data.image_path);
-          showPublished(latest.data);
+          await showConfirmedListing(latest.data, true);
           return;
         }
         throw new Error('Listing changed before save');
       }
-      savedRow = { ...payload, ...response.data };
       await removeUnusedPhotos(client, imagePath, previous?.image_path);
-
-      if (publicationStatus === 'published') {
-        showPublished(savedRow);
-      } else {
-        history.replaceState(null, '', i18n.href('add-listing.html?draft=' + encodeURIComponent(requestId)));
-        setMessage(status, 'editor.draftSaved');
-        resultLink.href = 'dashboard.html';
-        setMessage(resultLink, 'editor.viewDrafts');
-        result.hidden = false;
-      }
+      await showConfirmedListing({ ...payload, ...response.data });
     } catch (error) {
       if (error instanceof PhotoUploadError) {
         setMessage(status, error.messageKey);
