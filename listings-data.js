@@ -87,13 +87,32 @@ const OneOfTwoListings = (() => {
     return null;
   }
 
-  async function loadOpaqueBatch(client, ids, urls, projectOrigin) {
-    const { data, error } = await client.functions.invoke("listing-photo-urls", {
-      body: { listingIds: ids }
-    });
-    if (error || !Array.isArray(data?.photos)) {
-      throw new Error("Unable to load listing photos.");
+  function publicSignerUrl() {
+    const configured = window.OneOfTwoPhotoSignerUrl;
+    if (window.location.protocol === "file:" || typeof configured !== "string" ||
+        !configured.startsWith("https://") || /[?#]/.test(configured)) return null;
+    try {
+      const url = new URL(configured);
+      return url.pathname === "/listing-photo-urls" && !url.username && !url.password ? url.href : null;
+    } catch {
+      return null;
     }
+  }
+
+  async function loadOpaqueBatch(endpoint, ids, urls, projectOrigin) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ listingIds: ids }),
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      referrerPolicy: "no-referrer"
+    });
+    if (response.status === 429) return false;
+    if (!response.ok) throw new Error("Unable to load listing photos.");
+    const data = await response.json();
+    if (!Array.isArray(data?.photos) || data.photos.length > ids.length) throw new Error("Unable to load listing photos.");
 
     const requested = new Set(ids);
     for (const photo of data.photos) {
@@ -101,6 +120,7 @@ const OneOfTwoListings = (() => {
       const url = signedPhotoUrl(photo.url, projectOrigin);
       if (url) urls.set(photo.id, url);
     }
+    return true;
   }
 
   async function imageUrls(client, listings) {
@@ -123,10 +143,12 @@ const OneOfTwoListings = (() => {
     }
 
     const urls = emptyUrls();
+    const endpoint = publicSignerUrl();
+    if (!endpoint) return urls;
     const opaqueIds = ids.filter(id => typeof id === "string" && listingIdPattern.test(id));
     const projectOrigin = new URL(client.supabaseUrl).origin;
     for (let start = 0; start < opaqueIds.length; start += photoBatchSize) {
-      await loadOpaqueBatch(client, opaqueIds.slice(start, start + photoBatchSize), urls, projectOrigin);
+      if (!await loadOpaqueBatch(endpoint, opaqueIds.slice(start, start + photoBatchSize), urls, projectOrigin)) break;
     }
     return urls;
   }

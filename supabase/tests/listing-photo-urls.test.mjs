@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import { createHandler } from '../functions/listing-photo-urls/handler.mjs';
 
 const projectUrl = 'https://abababababababababab.supabase.co';
@@ -18,15 +20,20 @@ function request(body, origin = site) {
 }
 
 test('signs opaque objects returned by the restricted RPC, and exposes no metadata', async () => {
+  let lookups = 0;
   const handler = createHandler({ projectUrl, storageKey: backendKey, allowedOrigins: site,
     async fetchImpl(url, options) {
       assert.equal(url.origin, projectUrl);
       assert.equal(options.headers.apikey, backendKey);
       assert.equal(options.headers['Content-Type'], 'application/json');
       assert.equal(options.method, 'POST');
-      assert.equal(options.redirect, 'error');
+      assert.equal(options.redirect, 'manual');
       if (url.pathname === rpcPath) {
         assert.equal(url.search, '');
+        if (++lookups === 2) {
+          assert.deepEqual(JSON.parse(options.body), { listing_ids: [published] });
+          return Response.json([{ id: published, image_path: path }]);
+        }
         assert.deepEqual(JSON.parse(options.body), { listing_ids: [published, draft, legacy, unexpected] });
         return Response.json([
           { id: published, image_path: path },
@@ -36,7 +43,7 @@ test('signs opaque objects returned by the restricted RPC, and exposes no metada
         ]);
       }
       assert.equal(url.pathname, '/storage/v1/object/sign/listing-images');
-      assert.deepEqual(JSON.parse(options.body), { paths: [path], expiresIn: 300 });
+      assert.deepEqual(JSON.parse(options.body), { paths: [path], expiresIn: 120 });
       return Response.json([{ path, signedURL: `/object/sign/listing-images/${path}?token=fixture` }]);
     }
   });
@@ -45,6 +52,7 @@ test('signs opaque objects returned by the restricted RPC, and exposes no metada
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
   assert.deepEqual(await response.json(), { photos: [{ id: published,
     url: `${projectUrl}/storage/v1/object/sign/listing-images/${path}?token=fixture` }] });
+  assert.equal(lookups, 2);
 });
 
 test('rejects unexpected origins, payload fields, invalid IDs and oversized requests', async () => {
@@ -83,6 +91,7 @@ test('never calls Storage for an empty, overlong or denied RPC response', async 
     [Response.json([]), 200, { photos: [] }],
     [Response.json([{ id: published, image_path: path }, { id: draft, image_path: path }]), 503,
       { error: 'photos_unavailable' }],
+    [Response.redirect('https://unexpected.invalid/', 302), 503, { error: 'photos_unavailable' }],
     [Response.json({ details: backendKey }, { status: 403 }), 503, { error: 'photos_unavailable' }]
   ]) {
     let requests = 0;
@@ -98,4 +107,52 @@ test('never calls Storage for an empty, overlong or denied RPC response', async 
     assert.deepEqual(await response.json(), body);
     assert.equal(requests, 1);
   }
+});
+
+test('stops issuing signed URLs after withdrawal and discards a signature raced by an unpublish or photo replacement', async () => {
+  for (const replacement of [null, `photos/${draft}.jpg`]) {
+    let activePath = path;
+    let changeWhileSigning = false;
+    let signCalls = 0;
+    const handler = createHandler({ projectUrl, storageKey: backendKey, allowedOrigins: site,
+      fetchImpl(url, options) {
+        if (url.pathname === rpcPath) return Response.json(activePath ? [{ id: published, image_path: activePath }] : []);
+        signCalls++;
+        assert.equal(JSON.parse(options.body).expiresIn, 120);
+        if (changeWhileSigning) activePath = replacement;
+        return Response.json([{ path, signedURL: `/object/sign/listing-images/${path}?token=fixture` }]);
+      }
+    });
+    const previouslyIssued = await (await handler(request({ listingIds: [published] }))).json();
+    assert.equal(previouslyIssued.photos.length, 1);
+    changeWhileSigning = true;
+    assert.deepEqual(await (await handler(request({ listingIds: [published] }))).json(), { photos: [] });
+    activePath = null;
+    assert.deepEqual(await (await handler(request({ listingIds: [published] }))).json(), { photos: [] });
+    assert.equal(signCalls, 2);
+  }
+});
+
+test('does not deliver Storage signatures when the second authorization cannot be verified', async () => {
+  let rpcCalls = 0;
+  const handler = createHandler({ projectUrl, storageKey: backendKey, allowedOrigins: site,
+    fetchImpl(url) {
+      if (url.pathname === rpcPath) return ++rpcCalls === 1 ? Response.json([{ id: published, image_path: path }]) : new Response(null, { status: 503 });
+      return Response.json([{ path, signedURL: `/object/sign/listing-images/${path}?token=fixture` }]);
+    }
+  });
+  const response = await handler(request({ listingIds: [published] }));
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'photos_unavailable' });
+});
+
+test('the retired public Edge route cannot mint a signature', async () => {
+  const source = await readFile(new URL('../functions/listing-photo-urls/index.ts', import.meta.url), 'utf8');
+  let handler;
+  runInNewContext(source, { Response, Deno: { serve: callback => { handler = callback; } },
+    fetch() { assert.fail('The retired endpoint accessed an upstream service'); } });
+  const response = await handler(request({ listingIds: [published] }));
+  assert.equal(response.status, 410);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(await response.json(), { error: 'photo_signer_moved' });
 });

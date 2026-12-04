@@ -1,7 +1,6 @@
-import { createHandler } from './handler.mjs';
-
-Deno.serve(createHandler({
-  projectUrl: Deno.env.get('SUPABASE_URL'),
-  storageKey: Deno.env.get('ONEOFTWO_PHOTO_STORAGE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'),
-  allowedOrigins: Deno.env.get('ONEOFTWO_PHOTO_ORIGINS') ?? 'https://oneoftwo.com'
+// The public signer runs at the rate-limited Worker ingress. The old direct
+// endpoint cannot issue signatures, even with a valid browser JWT.
+Deno.serve(() => Response.json({ error: 'photo_signer_moved' }, {
+  status: 410,
+  headers: { 'Cache-Control': 'private, no-store' }
 }));

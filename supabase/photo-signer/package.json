@@ -1,0 +1,10 @@
+{
+  "name": "oneoftwo-photo-signer",
+  "private": true,
+  "scripts": {
+    "test": "node test-runtime.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
+  }
+}
