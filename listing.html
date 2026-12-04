@@ -290,12 +290,17 @@
     }
 
     async function showPhoto(client, item) {
-      if (!item.image_path && !item.image_url) return;
       const container = document.getElementById("listingPhoto");
       container.textContent = "Loading photo...";
-      const url = (await imageUrls(client, [item])).get(item.id);
-      if (!url) {
+      let url;
+      try {
+        url = (await imageUrls(client, [item])).get(item.id);
+      } catch {
         container.textContent = "Photo unavailable.";
+        return;
+      }
+      if (!url) {
+        container.textContent = "No photo provided.";
         return;
       }
 
