@@ -5,7 +5,7 @@ const allowedIdCount = 50;
 const maxRequestBytes = 4096;
 const signatureSeconds = 120;
 
-async function readIds(request) {
+async function readIds(request, timeout) {
   const contentType = request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   const encoding = request.headers.get('content-encoding');
   const length = request.headers.get('content-length');
@@ -17,7 +17,7 @@ async function readIds(request) {
   const timer = setTimeout(() => {
     timedOut = true;
     void reader.cancel().catch(() => {});
-  }, 3000);
+  }, timeout);
   let bytes = 0;
   let text = '';
   try {
@@ -46,7 +46,8 @@ async function readIds(request) {
 }
 
 // Use the protected Worker as the public entry point. Local rehearsals may call this core directly.
-export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImpl = fetch, admit, observe = () => {} }) {
+export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImpl = fetch, admit,
+  observe = () => {}, remainingTime = () => Infinity }) {
   const origin = new URL(projectUrl).origin;
   if (!/^https:\/\/[a-z0-9]{20}\.supabase\.co$/.test(origin) || !storageKey) {
     throw new Error('Listing photo service is missing its server configuration.');
@@ -65,8 +66,16 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
       return body === null ? new Response(null, options) : Response.json(body, options);
     }
     const unavailable = () => finish(503, 'upstream_unavailable', { error: 'photos_unavailable' });
+    const expired = () => finish(503, 'trial_expired', { error: 'photos_unavailable' });
+    const hasTime = () => remainingTime() > 0;
+    function upstreamSignal() {
+      const timeout = Math.min(8000, remainingTime());
+      if (!(timeout > 0)) throw new Error('Photo signing trial expired.');
+      return AbortSignal.timeout(timeout);
+    }
     if (caller && !origins.has(caller)) return finish(403, 'origin_denied', { error: 'origin_not_allowed' });
     if (caller) headers['Access-Control-Allow-Origin'] = caller;
+    if (!hasTime()) return expired();
     if (request.method === 'OPTIONS') {
       return finish(204, 'preflight', null, {
         'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -74,13 +83,15 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
       });
     }
     if (request.method !== 'POST') return finish(405, 'method_denied', { error: 'method_not_allowed' });
-    const ids = await readIds(request);
+    const ids = await readIds(request, Math.min(3000, remainingTime()));
+    if (!hasTime()) return expired();
     if (!ids) return finish(400, 'invalid_request', { error: 'invalid_listing_ids' });
     counts.requested = ids.length;
 
     try {
       if (admit) {
         const decision = await admit(request, ids.length);
+        if (!hasTime()) return expired();
         if (decision?.allowed !== true || Object.keys(decision).length !== 1) {
           if (decision?.allowed === false && decision.scope === 'global' && Object.keys(decision).length === 3 &&
             Number.isSafeInteger(decision.retryAfter) && decision.retryAfter >= 1) {
@@ -93,12 +104,13 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
       }
 
       async function visiblePaths(listingIds) {
+        const signal = upstreamSignal();
         counts.dbReads++;
         const query = await fetchImpl(new URL('/rest/v1/rpc/oneoftwo_published_listing_photo_paths', origin), {
-          method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
+          method: 'POST', redirect: 'manual', signal,
           headers: backendHeaders, body: JSON.stringify({ listing_ids: listingIds })
         });
-        if (!query.ok) throw new Error('Public photo lookup failed.');
+        if (!hasTime() || !query.ok) throw new Error('Public photo lookup unavailable.');
         const rows = await query.json();
         if (!Array.isArray(rows) || rows.length > listingIds.length) throw new Error('Invalid public photo lookup.');
         const requested = new Set(listingIds);
@@ -106,17 +118,21 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
           typeof row.image_path === 'string' && opaquePath.test(row.image_path));
       }
       const visible = await visiblePaths(ids);
+      if (!hasTime()) return expired();
       const paths = new Set(visible.map(row => row.image_path));
       if (!paths.size) return finish(200, 'no_public_photos', { photos: [] });
 
+      const signal = upstreamSignal();
       counts.storageCalls++;
       const signed = await fetchImpl(new URL('/storage/v1/object/sign/listing-images', origin), {
-        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
+        method: 'POST', redirect: 'manual', signal,
         headers: backendHeaders,
         body: JSON.stringify({ paths: [...paths], expiresIn: signatureSeconds })
       });
+      if (!hasTime()) return expired();
       if (!signed.ok) return unavailable();
       const entries = await signed.json();
+      if (!hasTime()) return expired();
       if (!Array.isArray(entries) || entries.length > paths.size) return unavailable();
       const urls = new Map();
       for (const entry of entries) {
@@ -135,10 +151,11 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
       const photos = candidates.filter(row => current.get(row.id) === row.image_path).map(row => ({
         id: row.id, url: urls.get(row.image_path)
       }));
+      if (!hasTime()) return expired();
       counts.delivered = photos.length;
       return finish(200, photos.length ? 'signed' : 'publication_changed', { photos });
     } catch {
-      return unavailable();
+      return hasTime() ? unavailable() : expired();
     }
   };
 }

@@ -1,13 +1,20 @@
 import { createHandler } from '../functions/listing-photo-urls/handler.mjs';
 
 const route = '/listing-photo-urls';
+const trialDurationMs = 180_000;
 
 function httpsOrigin(value) {
   try { const url = new URL(value); return url.protocol === 'https:' && url.origin === value; }
   catch { return false; }
 }
 
-export function createWorker({ fetchImpl = fetch, log = console.log } = {}) {
+function utcSecond(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) return NaN;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === value ? timestamp : NaN;
+}
+
+export function createWorker({ fetchImpl = fetch, log = console.log, now = Date.now } = {}) {
   function observe(metrics) {
     try { log(JSON.stringify({ event: 'photo_signer', ...metrics })); } catch { /* Do not affect admission. */ }
   }
@@ -25,6 +32,15 @@ export function createWorker({ fetchImpl = fetch, log = console.log } = {}) {
     if (!httpsOrigin(env.PHOTO_SIGNER_PUBLIC_ORIGIN) || url.origin !== env.PHOTO_SIGNER_PUBLIC_ORIGIN ||
       url.pathname !== route || url.search || url.hash) return refuse(404, 'route_denied');
     if (env.PHOTO_SIGNING_ENABLED !== 'true') return refuse(503, 'disabled');
+
+    const starts = utcSecond(env.PHOTO_SIGNING_TRIAL_START_UTC);
+    const ends = utcSecond(env.PHOTO_SIGNING_TRIAL_END_UTC);
+    if (ends - starts !== trialDurationMs) return refuse(503, 'trial_invalid');
+    const currentTime = now();
+    if (currentTime < starts) return refuse(503, 'trial_pending');
+    if (!(currentTime < ends)) return refuse(503, 'trial_expired');
+    const remainingTime = () => ends - now();
+
     const { SUPABASE_PROJECT_REF: project, PHOTO_SUPABASE_KEY: storageKey, PHOTO_QUOTA: namespace } = env;
     if (!/^[a-z0-9]{20}$/.test(project ?? '') || !/^sb_secret_[a-zA-Z0-9_-]+$/.test(storageKey ?? '') ||
       !namespace || !allowedOrigins.trim()) {
@@ -34,17 +50,19 @@ export function createWorker({ fetchImpl = fetch, log = console.log } = {}) {
     // Keep a single private Durable Object and the existing object name across versions.
     async function admit(_request, images) {
       try {
+        const timeout = Math.min(2500, remainingTime());
+        if (!(timeout > 0)) return { allowed: false };
         const quota = namespace.get(namespace.idFromName('photo-signing-budget'));
         const response = await quota.fetch('https://quota.internal/reserve', {
           method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ images }), signal: AbortSignal.timeout(2500)
+          body: JSON.stringify({ images }), signal: AbortSignal.timeout(timeout)
         });
-        if (response.status === 200) return await response.json();
+        if (remainingTime() > 0 && response.status === 200) return await response.json();
       } catch { /* A missing reservation must never reach Supabase. */ }
       return { allowed: false };
     }
 
     return createHandler({ projectUrl: `https://${project}.supabase.co`, storageKey, allowedOrigins,
-      fetchImpl, admit, observe })(request);
+      fetchImpl, admit, observe, remainingTime })(request);
   };
 }

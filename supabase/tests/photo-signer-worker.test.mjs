@@ -10,6 +10,10 @@ const photo = 'photos/22222222-2222-4222-8222-222222222222.png';
 const network = '198.51.100.27';
 const publicKey = 'sb_secret_local_fixture';
 const route = '/listing-photo-urls';
+const trialStart = '2030-01-02T03:04:00Z';
+const trialEnd = '2030-01-02T03:07:00Z';
+const startTime = Date.parse(trialStart);
+const endTime = Date.parse(trialEnd);
 
 function request({ url = signer + route, method = 'POST', headers = {},
   body = JSON.stringify({ listingIds: [id] }) } = {}) {
@@ -17,9 +21,10 @@ function request({ url = signer + route, method = 'POST', headers = {},
     body: method === 'POST' ? body : undefined });
 }
 
-function fixture(decide = () => Response.json({ allowed: true })) {
+function fixture(decide = () => Response.json({ allowed: true }), { now = () => startTime, receive } = {}) {
   const seen = { upstream: [], decisions: [], logs: [] };
   const env = { PHOTO_SIGNING_ENABLED: 'true', PHOTO_SIGNER_PUBLIC_ORIGIN: signer, PHOTO_SITE_ORIGINS: site,
+    PHOTO_SIGNING_TRIAL_START_UTC: trialStart, PHOTO_SIGNING_TRIAL_END_UTC: trialEnd,
     SUPABASE_PROJECT_REF: project, PHOTO_SUPABASE_KEY: publicKey,
     PHOTO_QUOTA: { idFromName: name => name, get: name => {
       assert.equal(name, 'photo-signing-budget');
@@ -34,15 +39,17 @@ function fixture(decide = () => Response.json({ allowed: true })) {
         return decide(payload);
       } };
     } } };
-  const worker = createWorker({ log: entry => seen.logs.push(entry), fetchImpl(url, options) {
+  const worker = createWorker({ now, log: entry => seen.logs.push(entry), fetchImpl(url, options) {
     assert.ok(seen.decisions.length > 0);
     assert.equal(url.origin, `https://${project}.supabase.co`);
     assert.equal(options.headers.apikey, publicKey);
     assert.equal(options.redirect, 'manual');
     seen.upstream.push(url.pathname);
-    if (url.pathname.startsWith('/rest/')) return Response.json([{ id, image_path: photo }]);
-    assert.deepEqual(JSON.parse(options.body), { paths: [photo], expiresIn: 120 });
-    return Response.json([{ path: photo, signedURL: `/object/sign/listing-images/${photo}?token=fixture-url-token` }]);
+    const isLookup = url.pathname.startsWith('/rest/');
+    if (!isLookup) assert.deepEqual(JSON.parse(options.body), { paths: [photo], expiresIn: 120 });
+    const response = isLookup ? Response.json([{ id, image_path: photo }])
+      : Response.json([{ path: photo, signedURL: `/object/sign/listing-images/${photo}?token=fixture-url-token` }]);
+    return receive ? receive(response, seen.upstream.length) : response;
   } });
   return { env, seen, worker };
 }
@@ -104,6 +111,101 @@ test('the emergency stop responds before reading upstream configuration or the q
   assert.deepEqual(seen.upstream, []);
   assert.deepEqual(JSON.parse(seen.logs[0]), { event: 'photo_signer', status: 503, outcome: 'disabled',
     requested: 0, signed: 0, delivered: 0, dbReads: 0, storageCalls: 0 });
+});
+
+async function assertTrialRefused(response, seen, outcome) {
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'photos_unavailable' });
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  const event = JSON.parse(seen.logs.at(-1));
+  assert.equal(event.outcome, outcome);
+  assert.equal(event.delivered, 0);
+}
+
+test('requires a canonical three-minute UTC window before reading quota or the signing key', async () => {
+  const invalid = [
+    [undefined, trialEnd], [trialStart, undefined],
+    [trialStart, '2030-01-02T03:07:00+00:00'],
+    [trialStart, '2030-01-02T03:07:00.000Z'],
+    ['2030-02-30T03:04:00Z', '2030-02-30T03:07:00Z'],
+    [trialStart, '2030-01-02T03:06:59Z'], [trialStart, '2030-01-02T03:07:01Z'],
+    [trialStart, trialStart], [trialEnd, trialStart]
+  ];
+  for (const [start, end] of invalid) {
+    const { env, seen, worker } = fixture();
+    const reads = [];
+    const config = new Proxy({ ...env, PHOTO_SIGNING_TRIAL_START_UTC: start, PHOTO_SIGNING_TRIAL_END_UTC: end }, {
+      get(target, name) { reads.push(name); return target[name]; }
+    });
+    await assertTrialRefused(await worker(request(), config), seen, 'trial_invalid');
+    assert.ok(!reads.includes('PHOTO_QUOTA') && !reads.includes('PHOTO_SUPABASE_KEY'));
+    assert.deepEqual(seen.decisions, []);
+    assert.deepEqual(seen.upstream, []);
+  }
+});
+
+test('admits requests from the UTC start until the millisecond before the end', async () => {
+  for (const [time, result] of [[startTime - 1, 'trial_pending'], [startTime, 'allowed'],
+    [endTime - 1, 'allowed'], [endTime, 'trial_expired'], [endTime + 1, 'trial_expired']]) {
+    const { env, seen, worker } = fixture(undefined, { now: () => time });
+    const reads = [];
+    const config = new Proxy(env, { get(target, name) { reads.push(name); return target[name]; } });
+    const response = await worker(request(), config);
+    if (result === 'allowed') {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).photos.length, 1);
+      assert.deepEqual(seen.decisions, [{ images: 1 }]);
+    } else {
+      await assertTrialRefused(response, seen, result);
+      assert.ok(!reads.includes('PHOTO_QUOTA') && !reads.includes('PHOTO_SUPABASE_KEY'));
+      assert.deepEqual(seen.decisions, []);
+      assert.deepEqual(seen.upstream, []);
+    }
+  }
+});
+
+test('a request body finishing at the deadline never enters global quota admission', async () => {
+  let time = endTime - 1000;
+  const { env, seen, worker } = fixture(undefined, { now: () => time });
+  const body = new ReadableStream({ pull(controller) {
+    time = endTime;
+    controller.enqueue(new TextEncoder().encode(JSON.stringify({ listingIds: [id] })));
+    controller.close();
+  } }, { highWaterMark: 0 });
+  const req = new Request(signer + route, { method: 'POST', duplex: 'half', body,
+    headers: { Origin: site, 'Content-Type': 'application/json' } });
+  assert.equal(time, endTime - 1000);
+  await assertTrialRefused(await worker(req, env), seen, 'trial_expired');
+  assert.deepEqual(seen.decisions, []);
+  assert.deepEqual(seen.upstream, []);
+});
+
+test('in-flight budget, lookup, signing and publication recheck cannot deliver after expiration', async t => {
+  const lookup = '/rest/v1/rpc/oneoftwo_published_listing_photo_paths';
+  const signing = '/storage/v1/object/sign/listing-images';
+  const stages = [['quota', []], ['lookup', [lookup]], ['signing', [lookup, signing]],
+    ['publication recheck', [lookup, signing, lookup]]];
+  for (const [stage, completed] of stages) await t.test(stage, async () => {
+    let time = endTime - 1000;
+    const { env, seen, worker } = fixture(() => {
+      if (stage === 'quota') time = endTime;
+      return Response.json({ allowed: true });
+    }, { now: () => time, receive(response, position) {
+      if (position === completed.length) {
+        // The fetch returned its headers, but decoding the body finishes at the deadline.
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const contents = await json();
+          time = endTime;
+          return contents;
+        };
+      }
+      return response;
+    } });
+    await assertTrialRefused(await worker(request(), env), seen, 'trial_expired');
+    assert.deepEqual(seen.decisions, [{ images: 1 }]);
+    assert.deepEqual(seen.upstream, completed);
+  });
 });
 
 test('reserves the same global budget with or without synthetic ingress metadata', async () => {
