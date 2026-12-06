@@ -1,0 +1,9 @@
+{
+  "name": "oneoftwo-photo-validation",
+  "private": true,
+  "dependencies": {
+    "fast-png": "7.0.1",
+    "jpeg-js": "0.4.4",
+    "wasm-webp": "0.1.0"
+  }
+}

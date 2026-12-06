@@ -18,7 +18,7 @@
 
 <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
   <script defer src="auth.js"></script>
-  <script defer src="listing-editor.js"></script>
+  <script type="module" src="listing-editor.js"></script>
   <style>
 
     * { box-sizing: border-box; }
@@ -458,7 +458,7 @@ select {
 
 <p id="listingStatus" class="note" role="status"></p>
         <p id="listingResult" hidden><a id="listingResultLink"></a></p>
-        <p id="newListingLink" hidden><a href="add-listing.html" data-i18n="editor.addAnother">Add another listing</a></p>
+        <p id="newListingLink" hidden><a href="add-listing.html?new=1" data-i18n="editor.addAnother">Add another listing</a></p>
       </form>
 
       <div id="preview" hidden>

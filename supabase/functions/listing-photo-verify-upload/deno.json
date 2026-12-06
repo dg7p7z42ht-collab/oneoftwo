@@ -1,0 +1,7 @@
+{
+  "imports": {
+    "fast-png": "npm:fast-png@7.0.1",
+    "jpeg-js": "npm:jpeg-js@0.4.4",
+    "wasm-webp/dist/esm/webp-wasm.js": "npm:wasm-webp@0.1.0/dist/esm/webp-wasm.js"
+  }
+}
