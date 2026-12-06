@@ -58,6 +58,17 @@ For a rebuild or version change, confirm the approved Cloudflare account, script
 
 Direct IPv4 and IPv6 reached Cloudflare on this hostname and received the disabled `503` response. The disabled response occurs before the Worker's client classification and budget check. Before enabling signing, require separate evidence of cross-zone rejection at WAF and same-zone rejection in the receiving Worker, before quota admission. Require evidence that the trusted classifier handles direct IPv4 and IPv6 `/64` on this hostname. Review the rejection evidence with zero reservations, database reads and Storage calls. Cloudflare Custom Domains can skip the target WAF for same-zone Worker subrequests. [Cloudflare Custom Domain security evaluation](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#security-evaluation-of-same-zone-subrequests)
 
+### Ingress acceptance record — 6 December 2026
+
+| Control | Evidence | Result |
+| --- | --- | --- |
+| Disabled Staging endpoint and listing writes | The canonical HTTPS endpoint returned `503 photos_unavailable` at the final check. The Staging write-gate RPC returned `false`. Version `8097914c` stayed deployed throughout this check. | Confirmed |
+| Cross-zone rejection | Cloudflare Security Events was filtered by the canonical host and the exact custom WAF rule. The Free plan's last-24-hours sample displayed no matching firewall events. The sample provides no positive execution evidence for this rule. | Pending live evidence |
+| Same-zone rejection and client identity | The reviewed Worker rejects untrusted client identity before reserving quota. Its existing local fixtures cover that order and IPv6 `/64` grouping. The deployed disabled handler returns before classification. | Local evidence only |
+| Quota and upstream side effects | Existing Cloudflare telemetry for the disabled Staging endpoint shows zero database reads, Storage calls and signatures. The disabled code returns before quota access. There is no sample of an ingress rejection correlated with the quota and upstream counters. | Confirmed for the disabled response only |
+
+Keep signing disabled until there is affirmative evidence of cross-zone rejection at WAF and same-zone rejection in the receiving Worker, with no associated quota reservation or Supabase traffic. The runtime evidence must also establish that client classification ignores untrusted forwarding data and consistently groups IPv6 by `/64`. Keep the prior direct IPv4/IPv6 result as transport evidence. [Cloudflare Security Events sampling](https://developers.cloudflare.com/waf/analytics/security-events/)
+
 ## Staging rollout after separate approval
 
 1. Confirm the approved commit, OneOfTwo-Staging project `fhvevqvezbenxzjfgpwp`, the private bucket, opaque read mode and the closed listing write gate. Record the current web build, Storage and announcement inventory, rollback artifacts, and the existing status of the old photo signer. Use a separate Cloudflare Worker, Durable Object namespace and secrets for Staging. This rollout uses the existing RPC and requires no new database grants or migrations.
