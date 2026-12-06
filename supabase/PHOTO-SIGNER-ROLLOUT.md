@@ -44,6 +44,20 @@ The `supabase/photo-signer/wrangler.toml` template ships with signing disabled, 
 
 Set secrets through the secure Cloudflare prompt or dashboard. Keep the Durable Object binding and namespace stable across revisions. The limiter persists the HMAC-derived identifier for the short client budget, then prunes expired rows on later activity. Raw client addresses and this derived identifier are excluded from application logs.
 
+### Recorded Staging deployment
+
+The [Staging profile](photo-signer/wrangler.staging.toml) records the disabled deployment on 6 December 2026. Worker version `8097914c-3730-498d-97bd-e04b85994517` serves 100% of traffic for `oneoftwo-photo-signer-staging`. It keeps the code from commit `d2d380ec18107b9eae07bc690079eb646938fac7`, the existing `PHOTO_QUOTA` binding and `PhotoQuota` SQLite namespace, and both Staging secret bindings. The profile uses the Custom Domain `photos-staging.oneoftwo.com`, allows the local web build at `http://127.0.0.1:8080`, and disables the `workers.dev` and version-preview URLs.
+
+Manage WAF separately from Wrangler. In the `oneoftwo.com` zone, keep the enabled `Block` rule `oneoftwo_photos_staging_block_worker_subrequests` at the start of the custom WAF rules. The expression limits the rule to the Staging photo host and uses Cloudflare's own Worker provenance field. Confirm a matching rule already exists before adding one. Keep the other zone rules and DNS records in place. [Cloudflare WAF for Worker subrequests](https://developers.cloudflare.com/waf/custom-rules/use-cases/block-worker-subrequests/)
+
+```text
+http.host eq "photos-staging.oneoftwo.com" and cf.worker.upstream_zone ne ""
+```
+
+For a rebuild or version change, confirm the approved Cloudflare account, script name and active version. Use the same `PhotoQuota` namespace and migration tag `v1`. Inherit the two secrets from the verified deployed version, or supply them through a secure Cloudflare prompt during an approved rebuild. Compare the candidate's code, bindings, disabled switch and route settings before moving traffic. Keep `8097914c-3730-498d-97bd-e04b85994517` as the disabled rollback point for this rollout. After rollback, verify `503 photos_unavailable`, zero upstream counters, the closed listing write gate and disabled alternate URLs. The WAF rule stays in place during a Worker version rollback. [Cloudflare versions and deployments](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/)
+
+Direct IPv4 and IPv6 reached Cloudflare on this hostname and received the disabled `503` response. The disabled response occurs before the Worker's client classification and budget check. Before enabling signing, require separate evidence of cross-zone rejection at WAF and same-zone rejection in the receiving Worker, before quota admission. Require evidence that the trusted classifier handles direct IPv4 and IPv6 `/64` on this hostname. Review the rejection evidence with zero reservations, database reads and Storage calls. Cloudflare Custom Domains can skip the target WAF for same-zone Worker subrequests. [Cloudflare Custom Domain security evaluation](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#security-evaluation-of-same-zone-subrequests)
+
 ## Staging rollout after separate approval
 
 1. Confirm the approved commit, OneOfTwo-Staging project `fhvevqvezbenxzjfgpwp`, the private bucket, opaque read mode and the closed listing write gate. Record the current web build, Storage and announcement inventory, rollback artifacts, and the existing status of the old photo signer. Use a separate Cloudflare Worker, Durable Object namespace and secrets for Staging. This rollout uses the existing RPC and requires no new database grants or migrations.
