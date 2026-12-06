@@ -4,19 +4,19 @@ import test from 'node:test';
 import { PhotoQuota } from '../photo-signer/limits.mjs';
 
 const minute = 60_000;
+const day = 86_400_000;
 const baseTime = Date.UTC(2026, 0, 1, 8);
-const client = number => number.toString(16).padStart(64, '0');
 
-function fixture(t) {
+function fixture(t, seed = () => {}) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
+  seed(db);
   let time = baseTime;
-  let failClientWrite = false;
+  let failWrite = false;
   t.mock.method(Date, 'now', () => time);
   const storage = {
     sql: {
       exec(query, ...values) {
-        if (failClientWrite && query.startsWith('INSERT OR REPLACE INTO client_quota')) throw new Error('test write failure');
         const statement = db.prepare(query);
         if (statement.columns().length) return statement.all(...values);
         statement.run(...values);
@@ -27,6 +27,7 @@ function fixture(t) {
       db.exec('BEGIN IMMEDIATE');
       try {
         const result = action();
+        if (failWrite) throw new Error('test write failure');
         db.exec('COMMIT');
         return result;
       } catch (error) {
@@ -43,123 +44,137 @@ function fixture(t) {
   return {
     db,
     send,
-    reserve: async (id, images) => {
-      const response = await send({ client: client(id), images });
+    reserve: async images => {
+      const response = await send({ images });
       assert.equal(response.status, 200);
       return response.json();
     },
+    state: () => db.prepare('SELECT * FROM global_quota WHERE singleton = 1').get(),
     move: milliseconds => { time += milliseconds; },
     restart: () => { quota = new PhotoQuota({ storage }); },
-    injectFailure: value => { failClientWrite = value; }
+    injectFailure: value => { failWrite = value; }
   };
 }
 
 test('rejects invalid reservation input without recording state', async t => {
-  const { db, send } = fixture(t);
-  for (const payload of [null, { client: 'forged', images: 1 }, { client: client(1), images: 0 },
-    { client: client(1), images: 51 }, { client: client(1), images: 1.5 },
-    { client: client(1), images: '2' }, { client: client(1), images: 1, now: 1 }]) {
+  const { db, send, state } = fixture(t);
+  for (const payload of [null, [], 1, {}, { images: 0 }, { images: 51 }, { images: 1.5 },
+    { images: '2' }, { images: 1, now: 1 }, { images: 1, client: 'a'.repeat(64) }]) {
     assert.equal((await send(payload)).status, 400);
   }
-  assert.equal((await send({ client: client(1), images: 1 }, '/reserve?bucket=other')).status, 404);
+  assert.equal((await send({ images: 1 }, '/reserve?bucket=other')).status, 404);
   assert.equal((await send(null, '/reserve', 'GET')).status, 404);
-  assert.equal(db.prepare('SELECT count(*) AS total FROM global_quota').get().total, 0);
+  assert.equal(state(), undefined);
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name = 'client_quota'").get(), undefined);
 });
 
-test('charges photos independently and does not spend quota on a denial', async t => {
-  const { db, reserve, move } = fixture(t);
-  assert.deepEqual(await reserve(1, 50), { allowed: true });
-  assert.deepEqual(await reserve(1, 50), { allowed: true });
-  assert.deepEqual(await reserve(1, 21), { allowed: false, scope: 'client', retryAfter: 1 });
-  assert.equal(db.prepare('SELECT daily_photos FROM global_quota').get().daily_photos, 100);
-  move(499);
-  assert.equal((await reserve(1, 21)).allowed, false);
-  move(1);
-  assert.equal((await reserve(1, 21)).allowed, true);
-});
-
-test('serializes competing reservations and keeps the counter on instance restart', async t => {
-  const { db, reserve, move, restart } = fixture(t);
-  const results = await Promise.all(Array.from({ length: 60 }, () => reserve(1, 1)));
-  assert.equal(results.filter(result => result.allowed).length, 12);
-  assert.ok(results.filter(result => !result.allowed).every(result => result.scope === 'client' && result.retryAfter === 5));
-  assert.equal(db.prepare('SELECT daily_requests FROM global_quota').get().daily_requests, 12);
-  restart();
-  move(4999);
-  assert.equal((await reserve(1, 1)).allowed, false);
-  move(1);
-  assert.equal((await reserve(1, 1)).allowed, true);
-});
-
-test('enforces the shared request ceiling for concurrent requests from distinct clients', async t => {
-  const { db, reserve } = fixture(t);
-  const results = await Promise.all(Array.from({ length: 180 }, (_, i) => reserve(i, 1)));
+test('serializes competing reservations and keeps the request counter on restart', async t => {
+  const { reserve, state, move, restart } = fixture(t);
+  const results = await Promise.all(Array.from({ length: 180 }, () => reserve(1)));
   assert.equal(results.filter(result => result.allowed).length, 120);
   assert.ok(results.filter(result => !result.allowed).every(result => result.scope === 'global' && result.retryAfter === 1));
-  assert.equal(db.prepare('SELECT count(*) AS total FROM client_quota').get().total, 120);
+  assert.equal(state().daily_requests, 120);
+  assert.equal(state().daily_photos, 120);
+  const full = state();
+  restart();
+  move(499);
+  assert.deepEqual(await reserve(1), { allowed: false, scope: 'global', retryAfter: 1 });
+  assert.deepEqual(state(), full);
+  move(1);
+  assert.deepEqual(await reserve(1), { allowed: true });
 });
 
-test('enforces the shared photo ceiling even below the request ceiling', async t => {
-  const { reserve, move } = fixture(t);
-  const results = await Promise.all(Array.from({ length: 30 }, (_, i) => reserve(i, 50)));
+test('enforces the shared photo ceiling below the request ceiling and spends nothing on denial', async t => {
+  const { reserve, state, move } = fixture(t);
+  const results = await Promise.all(Array.from({ length: 30 }, () => reserve(50)));
   assert.equal(results.filter(result => result.allowed).length, 24);
   assert.ok(results.filter(result => !result.allowed).every(result => result.scope === 'global' && result.retryAfter === 3));
-  move(50);
-  assert.equal((await reserve(100, 1)).allowed, true);
+  assert.equal(state().daily_requests, 24);
+  assert.equal(state().daily_photos, 1200);
+  const full = state();
+  move(49);
+  assert.deepEqual(await reserve(1), { allowed: false, scope: 'global', retryAfter: 1 });
+  assert.deepEqual(state(), full);
+  move(1);
+  assert.deepEqual(await reserve(1), { allowed: true });
 });
 
 test('daily ceilings are hard after minute refill and reset only at UTC midnight', async t => {
-  const { db, reserve, move } = fixture(t);
+  const { reserve, state, move } = fixture(t);
   for (let batch = 0; batch < 10; batch++) {
-    const results = await Promise.all(Array.from({ length: 100 }, (_, i) => reserve(batch * 100 + i, 1)));
+    const results = await Promise.all(Array.from({ length: 100 }, () => reserve(1)));
     assert.ok(results.every(result => result.allowed));
     move(minute);
   }
+  assert.equal(state().daily_requests, 1000);
   const wait = (16 * 60 - 10) * 60;
-  assert.deepEqual(await reserve(2000, 1), { allowed: false, scope: 'global', retryAfter: wait });
+  assert.deepEqual(await reserve(1), { allowed: false, scope: 'global', retryAfter: wait });
   move(wait * 1000 - 1);
-  assert.deepEqual(await reserve(2000, 1), { allowed: false, scope: 'global', retryAfter: 1 });
+  assert.deepEqual(await reserve(1), { allowed: false, scope: 'global', retryAfter: 1 });
   move(1);
   for (let batch = 0; batch < 5; batch++) {
-    const results = await Promise.all(Array.from({ length: 20 }, (_, i) => reserve(batch * 20 + i, 50)));
+    const results = await Promise.all(Array.from({ length: 20 }, () => reserve(50)));
     assert.ok(results.every(result => result.allowed));
     move(minute);
   }
-  assert.equal((await reserve(2001, 1)).scope, 'global');
-  const row = db.prepare('SELECT daily_requests,daily_photos FROM global_quota').get();
-  assert.equal(row.daily_requests, 100);
-  assert.equal(row.daily_photos, 5000);
+  assert.equal(state().daily_requests, 100);
+  assert.equal(state().daily_photos, 5000);
+  const full = state();
+  assert.equal((await reserve(1)).scope, 'global');
+  assert.deepEqual(state(), full);
 });
 
-test('rolls back both quota charges if a client update fails', async t => {
-  const { db, injectFailure, reserve } = fixture(t);
-  await reserve(1, 10);
+test('rolls back both quota charges when persisting a reservation fails', async t => {
+  const { injectFailure, reserve, state } = fixture(t);
+  assert.deepEqual(await reserve(10), { allowed: true });
+  const before = state();
   injectFailure(true);
-  await assert.rejects(reserve(2, 20), /test write failure/);
-  const row = db.prepare('SELECT daily_requests,daily_photos FROM global_quota').get();
-  assert.equal(row.daily_requests, 1);
-  assert.equal(row.daily_photos, 10);
-  assert.equal(db.prepare('SELECT count(*) AS total FROM client_quota').get().total, 1);
+  await assert.rejects(reserve(20), /test write failure/);
+  assert.deepEqual(state(), before);
+  injectFailure(false);
+  assert.deepEqual(await reserve(20), { allowed: true });
+  assert.equal(state().daily_requests, 2);
+  assert.equal(state().daily_photos, 30);
 });
 
-test('prunes inactive client state only after its bucket fully refills', async t => {
-  const { db, reserve, move } = fixture(t);
-  await reserve(1, 50);
-  move(minute - 1);
-  await reserve(2, 50);
-  const count = () => db.prepare('SELECT count(*) AS total FROM client_quota').get().total;
-  assert.equal(count(), 2);
-  move(1);
-  await reserve(3, 50);
-  assert.equal(count(), 2);
-  assert.equal(db.prepare('SELECT client FROM client_quota WHERE client = ?').get(client(1)), undefined);
+test('keeps global usage from the previous version and leaves legacy client rows unchanged', async t => {
+  const { db, reserve, state, restart } = fixture(t, database => {
+    database.exec(`CREATE TABLE global_quota (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), updated_at INTEGER NOT NULL,
+      request_units INTEGER NOT NULL, photo_units INTEGER NOT NULL,
+      utc_day INTEGER NOT NULL, daily_requests INTEGER NOT NULL, daily_photos INTEGER NOT NULL
+    );
+    CREATE TABLE client_quota (
+      client TEXT PRIMARY KEY NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      request_units INTEGER NOT NULL, photo_units INTEGER NOT NULL
+    );
+    CREATE INDEX client_quota_expiry ON client_quota(expires_at);`);
+    database.prepare('INSERT INTO global_quota VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(1, baseTime, 2 * minute, 50 * minute, Math.floor(baseTime / day), 999, 4999);
+    database.prepare('INSERT INTO client_quota VALUES (?, ?, ?, ?, ?)')
+      .run('a'.repeat(64), baseTime - 1, baseTime - minute, 0, 0);
+  });
+  const previousClientRows = db.prepare('SELECT * FROM client_quota').all();
+  const before = state();
+  assert.deepEqual(await reserve(2), { allowed: false, scope: 'global', retryAfter: 16 * 60 * 60 });
+  assert.deepEqual(state(), before);
+  assert.deepEqual(await reserve(1), { allowed: true });
+  assert.equal(state().daily_requests, 1000);
+  assert.equal(state().daily_photos, 5000);
+  restart();
+  assert.deepEqual(await reserve(1), { allowed: false, scope: 'global', retryAfter: 16 * 60 * 60 });
+  assert.deepEqual(db.prepare('SELECT * FROM client_quota').all(), previousClientRows);
 });
 
-test('a clock reversal cannot refill either minute bucket or the daily budget', async t => {
-  const { db, reserve, move, restart } = fixture(t);
-  await Promise.all(Array.from({ length: 12 }, () => reserve(1, 1)));
+test('a clock reversal cannot refill the minute budget or reset the UTC day', async t => {
+  const { reserve, state, move, restart } = fixture(t);
+  await Promise.all(Array.from({ length: 120 }, () => reserve(1)));
+  const before = state();
   move(-2 * minute);
   restart();
-  assert.deepEqual(await reserve(1, 1), { allowed: false, scope: 'client', retryAfter: 125 });
-  assert.equal(db.prepare('SELECT daily_requests FROM global_quota').get().daily_requests, 12);
+  assert.deepEqual(await reserve(1), { allowed: false, scope: 'global', retryAfter: 121 });
+  assert.deepEqual(state(), before);
+  move(-8 * 60 * minute);
+  assert.equal((await reserve(1)).allowed, false);
+  assert.deepEqual(state(), before);
 });

@@ -81,14 +81,11 @@ export function createHandler({ projectUrl, storageKey, allowedOrigins, fetchImp
     try {
       if (admit) {
         const decision = await admit(request, ids.length);
-        if (decision.allowed !== true) {
-          if (decision.outcome === 'client_unavailable') {
-            return finish(403, 'client_unavailable', { error: 'client_unavailable' });
-          }
-          const { scope, retryAfter } = decision;
-          if ((scope === 'client' || scope === 'global') && Number.isSafeInteger(retryAfter) && retryAfter >= 1) {
-            return finish(429, `quota_${scope}`, { error: 'rate_limited' }, {
-              'Retry-After': String(retryAfter), 'Access-Control-Expose-Headers': 'Retry-After'
+        if (decision?.allowed !== true || Object.keys(decision).length !== 1) {
+          if (decision?.allowed === false && decision.scope === 'global' && Object.keys(decision).length === 3 &&
+            Number.isSafeInteger(decision.retryAfter) && decision.retryAfter >= 1) {
+            return finish(429, 'quota_global', { error: 'rate_limited' }, {
+              'Retry-After': String(decision.retryAfter), 'Access-Control-Expose-Headers': 'Retry-After'
             });
           }
           return finish(503, 'quota_unavailable', { error: 'photos_unavailable' });
